@@ -1,940 +1,744 @@
-# MAGIC %md
-# MAGIC %md
-# MAGIC Engineering# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Topic 1: Incremental Processing
-# MAGIC
-# MAGIC
-# MAGIC First, what are we trying to solve?
-# MAGIC
-# MAGIC Right now FinFlow has:
-# MAGIC
-# MAGIC 1,005,000 raw transactions
-# MAGIC         ↓
-# MAGIC Bronze
-# MAGIC         ↓
-# MAGIC Silver
-# MAGIC         ↓
-# MAGIC Gold
-# MAGIC
-# MAGIC Imagine tomorrow another 20,000 transactions arrive.
-# MAGIC
-# MAGIC A bad pipeline does:
-# MAGIC
-# MAGIC 1,025,000 records
-# MAGIC ↓
-# MAGIC process ALL again
-# MAGIC
-# MAGIC An incremental pipeline does:
-# MAGIC
-# MAGIC Existing: 1,005,000
-# MAGIC New:         20,000
-# MAGIC              ↓
-# MAGIC       process only these
-# MAGIC              ↓
-# MAGIC Existing + new
-# MAGIC = 1,025,000
-# MAGIC
-# MAGIC That's the fundamental idea.
-# MAGIC
-# MAGIC But there's a problem in our current FinFlow
-# MAGIC
-# MAGIC Your current Bronze transactions have:
-# MAGIC
-# MAGIC transaction_id
-# MAGIC transaction_timestamp
-# MAGIC customer_id
-# MAGIC account_id
-# MAGIC merchant_id
-# MAGIC ...
-# MAGIC ingestion_timestamp
-# MAGIC
-# MAGIC And currently all 1,005,000 records have the same ingestion_timestamp.
-# MAGIC
-# MAGIC So we cannot honestly pretend that your existing dataset contains multiple historical batches.
-# MAGIC
-# MAGIC Instead, we're going to create a small simulated new batch to demonstrate the engineering pattern properly.
-# MAGIC
-# MAGIC That's actually better than faking historical metadata.# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT
-# MAGIC     ingestion_timestamp,
-# MAGIC     COUNT(*) AS record_count
-# MAGIC FROM Finflow_Project_catalog.bronze.transactions
-# MAGIC GROUP BY ingestion_timestamp
-# MAGIC ORDER BY ingestion_timestamp;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC For proper incremental processing, every incoming batch should have something that lets us distinguish:
-# MAGIC
-# MAGIC Batch 1 → existing data
-# MAGIC Batch 2 → tomorrow's arrival
-# MAGIC Batch 3 → next arrival
-# MAGIC ...
-# MAGIC
-# MAGIC For our project, we'll use a simple batch_id concept.
-# MAGIC
-# MAGIC The production Bronze table is left unchanged; the incremental pattern is demonstrated with a separate controlled table.
-# MAGIC
-# MAGIC The existing ingestion metadata is inspected to determine whether a reliable batch identifier is available.# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT
-# MAGIC     source_system,
-# MAGIC     COUNT(*) AS record_count
-# MAGIC FROM Finflow_Project_catalog.bronze.transactions
-# MAGIC GROUP BY source_system
-# MAGIC ORDER BY record_count DESC;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Step 1 — Create a new incoming batch
-# MAGIC
-# MAGIC A controlled sample is used to simulate a new source arrival with a new ingestion timestamp and batch identifier.
-# MAGIC
-# MAGIC This is an engineering demonstration only; the sampled transaction IDs are not treated as genuinely new financial transactions.# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.transactions_incremental_demo
-# MAGIC USING DELTA
-# MAGIC AS
-# MAGIC SELECT
-# MAGIC     transaction_id,
-# MAGIC     transaction_timestamp,
-# MAGIC     customer_id,
-# MAGIC     account_id,
-# MAGIC     merchant_id,
-# MAGIC     transaction_type,
-# MAGIC     channel,
-# MAGIC     amount,
-# MAGIC     currency,
-# MAGIC     status,
-# MAGIC     source_system,
-# MAGIC     current_timestamp() AS ingestion_timestamp,
-# MAGIC     'BATCH_002' AS batch_id
-# MAGIC FROM Finflow_Project_catalog.bronze.transactions
-# MAGIC LIMIT 1000;
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT
-# MAGIC     batch_id,
-# MAGIC     ingestion_timestamp,
-# MAGIC     COUNT(*) AS record_count
-# MAGIC FROM Finflow_Project_catalog.bronze.transactions_incremental_demo
-# MAGIC GROUP BY batch_id, ingestion_timestamp;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Step 1 — Identify the latest batch# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT
-# MAGIC     batch_id,
-# MAGIC     ingestion_timestamp,
-# MAGIC     COUNT(*) AS record_count
-# MAGIC FROM Finflow_Project_catalog.bronze.transactions_incremental_demo
-# MAGIC GROUP BY batch_id, ingestion_timestamp
-# MAGIC ORDER BY ingestion_timestamp DESC;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Step 2 — Create a processing control table# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.processed_batches
-# MAGIC USING DELTA
-# MAGIC AS
-# MAGIC SELECT
-# MAGIC     'BATCH_001' AS batch_id,
-# MAGIC     current_timestamp() AS processed_at;
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT *
-# MAGIC FROM Finflow_Project_catalog.bronze.processed_batches;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Step 3 — Detect unprocessed batches# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT
-# MAGIC     d.batch_id,
-# MAGIC     d.ingestion_timestamp,
-# MAGIC     COUNT(*) AS record_count
-# MAGIC FROM Finflow_Project_catalog.bronze.transactions_incremental_demo d
-# MAGIC LEFT JOIN Finflow_Project_catalog.bronze.processed_batches p
-# MAGIC     ON d.batch_id = p.batch_id
-# MAGIC WHERE p.batch_id IS NULL
-# MAGIC GROUP BY
-# MAGIC     d.batch_id,
-# MAGIC     d.ingestion_timestamp
-# MAGIC ORDER BY
-# MAGIC     d.ingestion_timestamp;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Step 4 — Process only the new batch# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.new_transactions_to_process
-# MAGIC USING DELTA
-# MAGIC AS
-# MAGIC SELECT d.*
-# MAGIC FROM Finflow_Project_catalog.bronze.transactions_incremental_demo d
-# MAGIC LEFT JOIN Finflow_Project_catalog.bronze.processed_batches p
-# MAGIC     ON d.batch_id = p.batch_id
-# MAGIC WHERE p.batch_id IS NULL;
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT
-# MAGIC     batch_id,
-# MAGIC     COUNT(*) AS records_to_process
-# MAGIC FROM Finflow_Project_catalog.bronze.new_transactions_to_process
-# MAGIC GROUP BY batch_id;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Mark BATCH_002 as processed# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC INSERT INTO Finflow_Project_catalog.bronze.processed_batches
-# MAGIC SELECT
-# MAGIC     'BATCH_002' AS batch_id,
-# MAGIC     current_timestamp() AS processed_at;
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT *
-# MAGIC FROM Finflow_Project_catalog.bronze.processed_batches
-# MAGIC ORDER BY processed_at;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Idempotency test
-# MAGIC
-# MAGIC Run the same detection query from Step 3 again:# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT
-# MAGIC     d.batch_id,
-# MAGIC     d.ingestion_timestamp,
-# MAGIC     COUNT(*) AS record_count
-# MAGIC FROM Finflow_Project_catalog.bronze.transactions_incremental_demo d
-# MAGIC LEFT JOIN Finflow_Project_catalog.bronze.processed_batches p
-# MAGIC     ON d.batch_id = p.batch_id
-# MAGIC WHERE p.batch_id IS NULL
-# MAGIC GROUP BY
-# MAGIC     d.batch_id,
-# MAGIC     d.ingestion_timestamp
-# MAGIC ORDER BY
-# MAGIC     d.ingestion_timestamp;
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT
-# MAGIC     d.batch_id,
-# MAGIC     d.ingestion_timestamp,
-# MAGIC     COUNT(*) AS record_count
-# MAGIC FROM Finflow_Project_catalog.bronze.transactions_incremental_demo d
-# MAGIC LEFT JOIN Finflow_Project_catalog.bronze.processed_batches p
-# MAGIC     ON d.batch_id = p.batch_id
-# MAGIC WHERE p.batch_id IS NULL
-# MAGIC GROUP BY
-# MAGIC     d.batch_id,
-# MAGIC     d.ingestion_timestamp
-# MAGIC ORDER BY
-# MAGIC     d.ingestion_timestamp;
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.new_transactions_to_process
-# MAGIC USING DELTA
-# MAGIC AS
-# MAGIC SELECT d.*
-# MAGIC FROM Finflow_Project_catalog.bronze.transactions_incremental_demo d
-# MAGIC LEFT JOIN Finflow_Project_catalog.bronze.processed_batches p
-# MAGIC     ON d.batch_id = p.batch_id
-# MAGIC WHERE p.batch_id IS NULL;
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT
-# MAGIC     batch_id,
-# MAGIC     COUNT(*) AS records_to_process
-# MAGIC FROM Finflow_Project_catalog.bronze.new_transactions_to_process
-# MAGIC GROUP BY batch_id;
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC INSERT INTO Finflow_Project_catalog.bronze.processed_batches
-# MAGIC SELECT
-# MAGIC     'BATCH_002' AS batch_id,
-# MAGIC     current_timestamp() AS processed_at;
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT *
-# MAGIC FROM Finflow_Project_catalog.bronze.processed_batches
-# MAGIC ORDER BY processed_at;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.processed_batches
-# MAGIC USING DELTA
-# MAGIC AS
-# MAGIC SELECT
-# MAGIC     batch_id,
-# MAGIC     MAX(processed_at) AS processed_at
-# MAGIC FROM Finflow_Project_catalog.bronze.processed_batches
-# MAGIC GROUP BY batch_id;
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT *
-# MAGIC FROM Finflow_Project_catalog.bronze.processed_batches
-# MAGIC ORDER BY processed_at;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT
-# MAGIC     d.batch_id,
-# MAGIC     COUNT(*) AS records_to_process
-# MAGIC FROM Finflow_Project_catalog.bronze.transactions_incremental_demo d
-# MAGIC LEFT JOIN Finflow_Project_catalog.bronze.processed_batches p
-# MAGIC     ON d.batch_id = p.batch_id
-# MAGIC WHERE p.batch_id IS NULL
-# MAGIC GROUP BY d.batch_id;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC If you get that, we've demonstrated the complete lifecycle:
-# MAGIC
-# MAGIC New batch arrives
-# MAGIC       ↓
-# MAGIC Detect unprocessed batch
-# MAGIC       ↓
-# MAGIC Process only that batch
-# MAGIC       ↓
-# MAGIC Record processing state
-# MAGIC       ↓
-# MAGIC Next pipeline run
-# MAGIC       ↓
-# MAGIC Already processed → SKIP
-# MAGIC 🧠 What you should remember
-# MAGIC
-# MAGIC Incremental Processing
-# MAGIC
-# MAGIC Processing only newly arrived or changed data instead of reprocessing the entire dataset.
-# MAGIC
-# MAGIC Watermark / processing state
-# MAGIC
-# MAGIC A value used to determine what data has already been processed.
-# MAGIC
-# MAGIC Idempotency
-# MAGIC
-# MAGIC Re-running the same pipeline should not create duplicate processing/results.
-# MAGIC
-# MAGIC And one important distinction:
-# MAGIC
-# MAGIC Incremental Processing ≠ MERGE
-# MAGIC
-# MAGIC Incremental → Which data should I process?
-# MAGIC MERGE → How should I insert/update that data in the target?# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC topic - MERGE / UPSERT.# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Create a small target table# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.merge_customer_demo
-# MAGIC USING DELTA
-# MAGIC AS
-# MAGIC SELECT
-# MAGIC     customer_id,
-# MAGIC     first_name,
-# MAGIC     last_name,
-# MAGIC     city,
-# MAGIC     state,
-# MAGIC     kyc_status,
-# MAGIC     risk_rating
-# MAGIC FROM Finflow_Project_catalog.silver.customers
-# MAGIC LIMIT 5;
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT *
-# MAGIC FROM Finflow_Project_catalog.bronze.merge_customer_demo;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Step 2 — Create incoming data# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.merge_customer_incoming
-# MAGIC USING DELTA
-# MAGIC AS
-# MAGIC
-# MAGIC SELECT
-# MAGIC     'C0000001' AS customer_id,
-# MAGIC     'Pooja' AS first_name,
-# MAGIC     'Mehta' AS last_name,
-# MAGIC     'MUMBAI' AS city,
-# MAGIC     'MAHARASHTRA' AS state,
-# MAGIC     'VERIFIED' AS kyc_status,
-# MAGIC     'HIGH' AS risk_rating
-# MAGIC
-# MAGIC UNION ALL
-# MAGIC
-# MAGIC SELECT
-# MAGIC     'C0000006',
-# MAGIC     'Rahul',
-# MAGIC     'Sharma',
-# MAGIC     'PUNE',
-# MAGIC     'MAHARASHTRA',
-# MAGIC     'VERIFIED',
-# MAGIC     'MEDIUM';
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT *
-# MAGIC FROM Finflow_Project_catalog.bronze.merge_customer_incoming;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Step 3 — Perform the MERGE# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC MERGE INTO Finflow_Project_catalog.bronze.merge_customer_demo AS target
-# MAGIC USING Finflow_Project_catalog.bronze.merge_customer_incoming AS source
-# MAGIC ON target.customer_id = source.customer_id
-# MAGIC
-# MAGIC WHEN MATCHED THEN
-# MAGIC     UPDATE SET
-# MAGIC         target.first_name = source.first_name,
-# MAGIC         target.last_name = source.last_name,
-# MAGIC         target.city = source.city,
-# MAGIC         target.state = source.state,
-# MAGIC         target.kyc_status = source.kyc_status,
-# MAGIC         target.risk_rating = source.risk_rating
-# MAGIC
-# MAGIC WHEN NOT MATCHED THEN
-# MAGIC     INSERT (
-# MAGIC         customer_id,
-# MAGIC         first_name,
-# MAGIC         last_name,
-# MAGIC         city,
-# MAGIC         state,
-# MAGIC         kyc_status,
-# MAGIC         risk_rating
-# MAGIC     )
-# MAGIC     VALUES (
-# MAGIC         source.customer_id,
-# MAGIC         source.first_name,
-# MAGIC         source.last_name,
-# MAGIC         source.city,
-# MAGIC         source.state,
-# MAGIC         source.kyc_status,
-# MAGIC         source.risk_rating
-# MAGIC     );
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT *
-# MAGIC FROM Finflow_Project_catalog.bronze.merge_customer_demo
-# MAGIC ORDER BY customer_id;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Step 4 — The important production test: run it again# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC MERGE INTO Finflow_Project_catalog.bronze.merge_customer_demo AS target
-# MAGIC USING Finflow_Project_catalog.bronze.merge_customer_incoming AS source
-# MAGIC ON target.customer_id = source.customer_id
-# MAGIC
-# MAGIC WHEN MATCHED THEN
-# MAGIC     UPDATE SET
-# MAGIC         target.first_name = source.first_name,
-# MAGIC         target.last_name = source.last_name,
-# MAGIC         target.city = source.city,
-# MAGIC         target.state = source.state,
-# MAGIC         target.kyc_status = source.kyc_status,
-# MAGIC         target.risk_rating = source.risk_rating
-# MAGIC
-# MAGIC WHEN NOT MATCHED THEN
-# MAGIC     INSERT (
-# MAGIC         customer_id,
-# MAGIC         first_name,
-# MAGIC         last_name,
-# MAGIC         city,
-# MAGIC         state,
-# MAGIC         kyc_status,
-# MAGIC         risk_rating
-# MAGIC     )
-# MAGIC     VALUES (
-# MAGIC         source.customer_id,
-# MAGIC         source.first_name,
-# MAGIC         source.last_name,
-# MAGIC         source.city,
-# MAGIC         source.state,
-# MAGIC         source.kyc_status,
-# MAGIC         source.risk_rating
-# MAGIC     );
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT
-# MAGIC     customer_id,
-# MAGIC     COUNT(*) AS record_count
-# MAGIC FROM Finflow_Project_catalog.bronze.merge_customer_demo
-# MAGIC GROUP BY customer_id
-# MAGIC ORDER BY customer_id;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Step 5 — What if the source has duplicate keys?# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.merge_duplicate_source
-# MAGIC USING DELTA
-# MAGIC AS
-# MAGIC
-# MAGIC SELECT
-# MAGIC     'C0000007' AS customer_id,
-# MAGIC     'Rahul' AS first_name,
-# MAGIC     'Sharma' AS last_name,
-# MAGIC     'PUNE' AS city,
-# MAGIC     'MAHARASHTRA' AS state,
-# MAGIC     'VERIFIED' AS kyc_status,
-# MAGIC     'LOW' AS risk_rating,
-# MAGIC     TIMESTAMP('2026-09-18 18:00:00') AS update_timestamp
-# MAGIC
-# MAGIC UNION ALL
-# MAGIC
-# MAGIC SELECT
-# MAGIC     'C0000007',
-# MAGIC     'Rahul',
-# MAGIC     'Sharma',
-# MAGIC     'MUMBAI',
-# MAGIC     'MAHARASHTRA',
-# MAGIC     'VERIFIED',
-# MAGIC     'HIGH',
-# MAGIC     TIMESTAMP('2026-09-18 18:10:00');
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT
-# MAGIC     customer_id,
-# MAGIC     COUNT(*) AS record_count
-# MAGIC FROM Finflow_Project_catalog.bronze.merge_duplicate_source
-# MAGIC GROUP BY customer_id
-# MAGIC HAVING COUNT(*) > 1;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Step 6 — Keep only the latest record per customer# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.merge_duplicate_source_clean
-# MAGIC USING DELTA
-# MAGIC AS
-# MAGIC SELECT
-# MAGIC     customer_id,
-# MAGIC     first_name,
-# MAGIC     last_name,
-# MAGIC     city,
-# MAGIC     state,
-# MAGIC     kyc_status,
-# MAGIC     risk_rating,
-# MAGIC     update_timestamp
-# MAGIC FROM (
-# MAGIC     SELECT
-# MAGIC         *,
-# MAGIC         ROW_NUMBER() OVER (
-# MAGIC             PARTITION BY customer_id
-# MAGIC             ORDER BY update_timestamp DESC
-# MAGIC         ) AS rn
-# MAGIC     FROM Finflow_Project_catalog.bronze.merge_duplicate_source
-# MAGIC )
-# MAGIC WHERE rn = 1;
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT *
-# MAGIC FROM Finflow_Project_catalog.bronze.merge_duplicate_source_clean;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Step 8 — MERGE the deduplicated source# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC MERGE INTO Finflow_Project_catalog.bronze.merge_customer_demo AS target
-# MAGIC USING Finflow_Project_catalog.bronze.merge_duplicate_source_clean AS source
-# MAGIC ON target.customer_id = source.customer_id
-# MAGIC
-# MAGIC WHEN MATCHED THEN
-# MAGIC     UPDATE SET
-# MAGIC         target.first_name = source.first_name,
-# MAGIC         target.last_name = source.last_name,
-# MAGIC         target.city = source.city,
-# MAGIC         target.state = source.state,
-# MAGIC         target.kyc_status = source.kyc_status,
-# MAGIC         target.risk_rating = source.risk_rating
-# MAGIC
-# MAGIC WHEN NOT MATCHED THEN
-# MAGIC     INSERT (
-# MAGIC         customer_id,
-# MAGIC         first_name,
-# MAGIC         last_name,
-# MAGIC         city,
-# MAGIC         state,
-# MAGIC         kyc_status,
-# MAGIC         risk_rating
-# MAGIC     )
-# MAGIC     VALUES (
-# MAGIC         source.customer_id,
-# MAGIC         source.first_name,
-# MAGIC         source.last_name,
-# MAGIC         source.city,
-# MAGIC         source.state,
-# MAGIC         source.kyc_status,
-# MAGIC         source.risk_rating
-# MAGIC     );
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT *
-# MAGIC FROM Finflow_Project_catalog.bronze.merge_customer_demo
-# MAGIC WHERE customer_id = 'C0000007';
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Topic 3 — Data Quality Gates.# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Step 1 — Establish quality rules
-# MAGIC For our silver.transactions, let's start with practical rules rather than 20 checks at once.
-# MAGIC
-# MAGIC We'll validate:
-# MAGIC
-# MAGIC Rule	What we're checking
-# MAGIC transaction_id	Must not be NULL
-# MAGIC customer_id	Must not be NULL
-# MAGIC account_id	Must not be NULL
-# MAGIC status	Must be a valid transaction status
-# MAGIC amount	NULL amounts should be flagged
-# MAGIC duplicates	transaction_id should be unique
-# MAGIC
-# MAGIC Critical rules stop the pipeline; warning conditions are recorded separately.
-# MAGIC
-# MAGIC For example, your existing data has 2,488 NULL transaction amounts. That's a data-quality issue, but whether it should block processing depends on the business rule.# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.transaction_quality_gate
-# MAGIC USING DELTA
-# MAGIC AS
-# MAGIC SELECT
-# MAGIC     current_timestamp() AS check_timestamp,
-# MAGIC
-# MAGIC     COUNT(*) AS total_records,
-# MAGIC
-# MAGIC     SUM(CASE
-# MAGIC         WHEN transaction_id IS NULL THEN 1
-# MAGIC         ELSE 0
-# MAGIC     END) AS null_transaction_id,
-# MAGIC
-# MAGIC     SUM(CASE
-# MAGIC         WHEN customer_id IS NULL THEN 1
-# MAGIC         ELSE 0
-# MAGIC     END) AS null_customer_id,
-# MAGIC
-# MAGIC     SUM(CASE
-# MAGIC         WHEN account_id IS NULL THEN 1
-# MAGIC         ELSE 0
-# MAGIC     END) AS null_account_id,
-# MAGIC
-# MAGIC     SUM(CASE
-# MAGIC         WHEN status NOT IN ('SUCCESS', 'FAILED', 'PENDING', 'REVERSED')
-# MAGIC              OR status IS NULL
-# MAGIC         THEN 1
-# MAGIC         ELSE 0
-# MAGIC     END) AS invalid_status,
-# MAGIC
-# MAGIC     SUM(CASE
-# MAGIC         WHEN amount IS NULL THEN 1
-# MAGIC         ELSE 0
-# MAGIC     END) AS null_amount,
-# MAGIC
-# MAGIC     COUNT(*) -
-# MAGIC     COUNT(DISTINCT transaction_id) AS duplicate_transaction_ids
-# MAGIC
-# MAGIC FROM Finflow_Project_catalog.silver.transactions;
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT *
-# MAGIC FROM Finflow_Project_catalog.bronze.transaction_quality_gate;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Step 3 — Define PASS / FAIL
-# MAGIC
-# MAGIC For FinFlow, let's use these rules:
-# MAGIC
-# MAGIC Critical rules → pipeline must fail:
-# MAGIC
-# MAGIC transaction_id NULL      = 0
-# MAGIC customer_id NULL         = 0
-# MAGIC account_id NULL           = 0
-# MAGIC invalid status            = 0
-# MAGIC duplicate transaction_id = 0
-# MAGIC
-# MAGIC Warning rule:
-# MAGIC
-# MAGIC NULL amount > 0 → WARNING
-# MAGIC
-# MAGIC We're deliberately not failing the pipeline because of NULL amounts, since your existing FinFlow data contains 2,488 of them and we've already decided they need business handling rather than blindly deleting them.# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT
-# MAGIC     check_timestamp,
-# MAGIC     total_records,
-# MAGIC     null_transaction_id,
-# MAGIC     null_customer_id,
-# MAGIC     null_account_id,
-# MAGIC     invalid_status,
-# MAGIC     null_amount,
-# MAGIC     duplicate_transaction_ids,
-# MAGIC
-# MAGIC     CASE
-# MAGIC         WHEN null_transaction_id = 0
-# MAGIC          AND null_customer_id = 0
-# MAGIC          AND null_account_id = 0
-# MAGIC          AND invalid_status = 0
-# MAGIC          AND duplicate_transaction_ids = 0
-# MAGIC         THEN 'PASS'
-# MAGIC         ELSE 'FAIL'
-# MAGIC     END AS gate_status,
-# MAGIC
-# MAGIC     CASE
-# MAGIC         WHEN null_amount = 0
-# MAGIC         THEN 'PASS'
-# MAGIC         ELSE 'WARNING'
-# MAGIC     END AS amount_quality_status
-# MAGIC
-# MAGIC FROM Finflow_Project_catalog.bronze.transaction_quality_gate;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Step 4 — Create a failing test case# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Step 4A — Recreate the test table# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.transaction_quality_test
-# MAGIC USING DELTA
-# MAGIC AS
-# MAGIC SELECT
-# MAGIC     transaction_id,
-# MAGIC     transaction_timestamp,
-# MAGIC     customer_id,
-# MAGIC     account_id,
-# MAGIC     merchant_id,
-# MAGIC     transaction_type,
-# MAGIC     channel,
-# MAGIC     amount,
-# MAGIC     currency,
-# MAGIC     status,
-# MAGIC     source_system
-# MAGIC FROM Finflow_Project_catalog.silver.transactions
-# MAGIC LIMIT 1000;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Then add our deliberately bad record# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC INSERT INTO Finflow_Project_catalog.bronze.transaction_quality_test
-# MAGIC VALUES (
-# MAGIC     NULL,
-# MAGIC     NULL,
-# MAGIC     'C0000001',
-# MAGIC     'A0000001',
-# MAGIC     NULL,
-# MAGIC     'CARD_PURCHASE',
-# MAGIC     'MOBILE',
-# MAGIC     500.00,
-# MAGIC     'INR',
-# MAGIC     'INVALID_STATUS',
-# MAGIC     'TEST_SYSTEM'
-# MAGIC );
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT COUNT(*) AS total_records
-# MAGIC FROM Finflow_Project_catalog.bronze.transaction_quality_test;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Step 4B — Run the actual quality gate# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT
-# MAGIC     COUNT(*) AS total_records,
-# MAGIC
-# MAGIC     SUM(
-# MAGIC         CASE
-# MAGIC             WHEN transaction_id IS NULL THEN 1
-# MAGIC             ELSE 0
-# MAGIC         END
-# MAGIC     ) AS null_transaction_id,
-# MAGIC
-# MAGIC     SUM(
-# MAGIC         CASE
-# MAGIC             WHEN customer_id IS NULL THEN 1
-# MAGIC             ELSE 0
-# MAGIC         END
-# MAGIC     ) AS null_customer_id,
-# MAGIC
-# MAGIC     SUM(
-# MAGIC         CASE
-# MAGIC             WHEN account_id IS NULL THEN 1
-# MAGIC             ELSE 0
-# MAGIC         END
-# MAGIC     ) AS null_account_id,
-# MAGIC
-# MAGIC     SUM(
-# MAGIC         CASE
-# MAGIC             WHEN status NOT IN ('SUCCESS', 'FAILED', 'PENDING', 'REVERSED')
-# MAGIC                  OR status IS NULL
-# MAGIC             THEN 1
-# MAGIC             ELSE 0
-# MAGIC         END
-# MAGIC     ) AS invalid_status,
-# MAGIC
-# MAGIC     SUM(
-# MAGIC         CASE
-# MAGIC             WHEN amount IS NULL THEN 1
-# MAGIC             ELSE 0
-# MAGIC         END
-# MAGIC     ) AS null_amount
-# MAGIC
-# MAGIC FROM Finflow_Project_catalog.bronze.transaction_quality_test;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Step 4C — Convert the checks into PASS/FAIL# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT
-# MAGIC     CASE
-# MAGIC         WHEN SUM(CASE WHEN transaction_id IS NULL THEN 1 ELSE 0 END) = 0
-# MAGIC          AND SUM(CASE WHEN customer_id IS NULL THEN 1 ELSE 0 END) = 0
-# MAGIC          AND SUM(CASE WHEN account_id IS NULL THEN 1 ELSE 0 END) = 0
-# MAGIC          AND SUM(
-# MAGIC                 CASE
-# MAGIC                     WHEN status NOT IN ('SUCCESS', 'FAILED', 'PENDING', 'REVERSED')
-# MAGIC                          OR status IS NULL
-# MAGIC                     THEN 1
-# MAGIC                     ELSE 0
-# MAGIC                 END
-# MAGIC              ) = 0
-# MAGIC         THEN 'PASS'
-# MAGIC         ELSE 'FAIL'
-# MAGIC     END AS gate_status
-# MAGIC FROM Finflow_Project_catalog.bronze.transaction_quality_test;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Step 5 — Separate valid and invalid records
-# MAGIC
-# MAGIC 5A. Create a quarantine table# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.transaction_quarantine
-# MAGIC USING DELTA
-# MAGIC AS
-# MAGIC SELECT
-# MAGIC     *,
-# MAGIC     CASE
-# MAGIC         WHEN transaction_id IS NULL THEN 'NULL_TRANSACTION_ID'
-# MAGIC         WHEN customer_id IS NULL THEN 'NULL_CUSTOMER_ID'
-# MAGIC         WHEN account_id IS NULL THEN 'NULL_ACCOUNT_ID'
-# MAGIC         WHEN status NOT IN ('SUCCESS', 'FAILED', 'PENDING', 'REVERSED')
-# MAGIC              OR status IS NULL
-# MAGIC             THEN 'INVALID_STATUS'
-# MAGIC         ELSE 'UNKNOWN'
-# MAGIC     END AS rejection_reason,
-# MAGIC     current_timestamp() AS quarantined_at
-# MAGIC FROM Finflow_Project_catalog.bronze.transaction_quality_test
-# MAGIC WHERE transaction_id IS NULL
-# MAGIC    OR customer_id IS NULL
-# MAGIC    OR account_id IS NULL
-# MAGIC    OR status NOT IN ('SUCCESS', 'FAILED', 'PENDING', 'REVERSED')
-# MAGIC    OR status IS NULL;
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT *
-# MAGIC FROM Finflow_Project_catalog.bronze.transaction_quarantine;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC Step 5B — Create the valid dataset# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.transaction_quality_passed
-# MAGIC USING DELTA
-# MAGIC AS
-# MAGIC SELECT *
-# MAGIC FROM Finflow_Project_catalog.bronze.transaction_quality_test
-# MAGIC WHERE transaction_id IS NOT NULL
-# MAGIC   AND customer_id IS NOT NULL
-# MAGIC   AND account_id IS NOT NULL
-# MAGIC   AND status IN ('SUCCESS', 'FAILED', 'PENDING', 'REVERSED');
-
-# COMMAND ----------
-
-# MAGIC %sql
-# MAGIC SELECT COUNT(*) AS passed_records
-# MAGIC FROM Finflow_Project_catalog.bronze.transaction_quality_passed;
-
-# COMMAND ----------# MAGIC %md
-# MAGIC %md
-# MAGIC We don't necessarily throw away bad data.
-# MAGIC
-# MAGIC We isolate it, record why it failed, and allow good data to continue when the business rules permit it.
-# MAGIC
-# MAGIC For your interview:
-# MAGIC
-# MAGIC "I implemented data quality gates with critical validation rules. Valid records proceed downstream, while failed records are quarantined with a rejection reason and timestamp for investigation."
-# MAGIC
-# MAGIC That's a very solid engineering concept for FinFlow.
+-- Databricks notebook source
+-- Engineering Layer
+
+-- COMMAND ----------
+
+-- ============================================================
+-- TOPIC 1: INCREMENTAL PROCESSING
+-- Process only newly arrived data instead of reprocessing everything.
+-- The production Bronze table is left unchanged; the pattern is demonstrated
+-- with a separate controlled table (a simulated new batch).
+-- ============================================================
+
+SELECT
+    ingestion_timestamp,
+    COUNT(*) AS record_count
+FROM Finflow_Project_catalog.bronze.transactions
+GROUP BY ingestion_timestamp
+ORDER BY ingestion_timestamp;
+
+-- COMMAND ----------
+
+SELECT
+    source_system,
+    COUNT(*) AS record_count
+FROM Finflow_Project_catalog.bronze.transactions
+GROUP BY source_system
+ORDER BY record_count DESC;
+
+-- COMMAND ----------
+
+-- Step 1: Create a new incoming batch
+-- (engineering demonstration only; sampled IDs are not genuinely new transactions)
+CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.transactions_incremental_demo
+USING DELTA
+AS
+SELECT
+    transaction_id,
+    transaction_timestamp,
+    customer_id,
+    account_id,
+    merchant_id,
+    transaction_type,
+    channel,
+    amount,
+    currency,
+    status,
+    source_system,
+    current_timestamp() AS ingestion_timestamp,
+    'BATCH_002' AS batch_id
+FROM Finflow_Project_catalog.bronze.transactions
+LIMIT 1000;
+
+-- COMMAND ----------
+
+SELECT
+    batch_id,
+    ingestion_timestamp,
+    COUNT(*) AS record_count
+FROM Finflow_Project_catalog.bronze.transactions_incremental_demo
+GROUP BY batch_id, ingestion_timestamp;
+
+-- COMMAND ----------
+
+-- Step 1: Identify the latest batch
+SELECT
+    batch_id,
+    ingestion_timestamp,
+    COUNT(*) AS record_count
+FROM Finflow_Project_catalog.bronze.transactions_incremental_demo
+GROUP BY batch_id, ingestion_timestamp
+ORDER BY ingestion_timestamp DESC;
+
+-- COMMAND ----------
+
+-- Step 2: Create a processing control table
+CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.processed_batches
+USING DELTA
+AS
+SELECT
+    'BATCH_001' AS batch_id,
+    current_timestamp() AS processed_at;
+
+-- COMMAND ----------
+
+SELECT *
+FROM Finflow_Project_catalog.bronze.processed_batches;
+
+-- COMMAND ----------
+
+-- Step 3: Detect unprocessed batches
+SELECT
+    d.batch_id,
+    d.ingestion_timestamp,
+    COUNT(*) AS record_count
+FROM Finflow_Project_catalog.bronze.transactions_incremental_demo d
+LEFT JOIN Finflow_Project_catalog.bronze.processed_batches p
+    ON d.batch_id = p.batch_id
+WHERE p.batch_id IS NULL
+GROUP BY
+    d.batch_id,
+    d.ingestion_timestamp
+ORDER BY
+    d.ingestion_timestamp;
+
+-- COMMAND ----------
+
+-- Step 4: Process only the new batch
+CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.new_transactions_to_process
+USING DELTA
+AS
+SELECT d.*
+FROM Finflow_Project_catalog.bronze.transactions_incremental_demo d
+LEFT JOIN Finflow_Project_catalog.bronze.processed_batches p
+    ON d.batch_id = p.batch_id
+WHERE p.batch_id IS NULL;
+
+-- COMMAND ----------
+
+SELECT
+    batch_id,
+    COUNT(*) AS records_to_process
+FROM Finflow_Project_catalog.bronze.new_transactions_to_process
+GROUP BY batch_id;
+
+-- COMMAND ----------
+
+-- Mark BATCH_002 as processed
+INSERT INTO Finflow_Project_catalog.bronze.processed_batches
+SELECT
+    'BATCH_002' AS batch_id,
+    current_timestamp() AS processed_at;
+
+-- COMMAND ----------
+
+SELECT *
+FROM Finflow_Project_catalog.bronze.processed_batches
+ORDER BY processed_at;
+
+-- COMMAND ----------
+
+-- Idempotency test: run the same detection query from Step 3 again
+SELECT
+    d.batch_id,
+    d.ingestion_timestamp,
+    COUNT(*) AS record_count
+FROM Finflow_Project_catalog.bronze.transactions_incremental_demo d
+LEFT JOIN Finflow_Project_catalog.bronze.processed_batches p
+    ON d.batch_id = p.batch_id
+WHERE p.batch_id IS NULL
+GROUP BY
+    d.batch_id,
+    d.ingestion_timestamp
+ORDER BY
+    d.ingestion_timestamp;
+
+-- COMMAND ----------
+
+SELECT
+    d.batch_id,
+    d.ingestion_timestamp,
+    COUNT(*) AS record_count
+FROM Finflow_Project_catalog.bronze.transactions_incremental_demo d
+LEFT JOIN Finflow_Project_catalog.bronze.processed_batches p
+    ON d.batch_id = p.batch_id
+WHERE p.batch_id IS NULL
+GROUP BY
+    d.batch_id,
+    d.ingestion_timestamp
+ORDER BY
+    d.ingestion_timestamp;
+
+-- COMMAND ----------
+
+CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.new_transactions_to_process
+USING DELTA
+AS
+SELECT d.*
+FROM Finflow_Project_catalog.bronze.transactions_incremental_demo d
+LEFT JOIN Finflow_Project_catalog.bronze.processed_batches p
+    ON d.batch_id = p.batch_id
+WHERE p.batch_id IS NULL;
+
+-- COMMAND ----------
+
+SELECT
+    batch_id,
+    COUNT(*) AS records_to_process
+FROM Finflow_Project_catalog.bronze.new_transactions_to_process
+GROUP BY batch_id;
+
+-- COMMAND ----------
+
+INSERT INTO Finflow_Project_catalog.bronze.processed_batches
+SELECT
+    'BATCH_002' AS batch_id,
+    current_timestamp() AS processed_at;
+
+-- COMMAND ----------
+
+SELECT *
+FROM Finflow_Project_catalog.bronze.processed_batches
+ORDER BY processed_at;
+
+-- COMMAND ----------
+
+-- Remove duplicate batch rows from the control table
+CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.processed_batches
+USING DELTA
+AS
+SELECT
+    batch_id,
+    MAX(processed_at) AS processed_at
+FROM Finflow_Project_catalog.bronze.processed_batches
+GROUP BY batch_id;
+
+-- COMMAND ----------
+
+SELECT *
+FROM Finflow_Project_catalog.bronze.processed_batches
+ORDER BY processed_at;
+
+-- COMMAND ----------
+
+-- Final idempotency check: no unprocessed batches should remain
+SELECT
+    d.batch_id,
+    COUNT(*) AS records_to_process
+FROM Finflow_Project_catalog.bronze.transactions_incremental_demo d
+LEFT JOIN Finflow_Project_catalog.bronze.processed_batches p
+    ON d.batch_id = p.batch_id
+WHERE p.batch_id IS NULL
+GROUP BY d.batch_id;
+
+-- COMMAND ----------
+
+-- Incremental lifecycle:
+-- New batch arrives -> detect unprocessed batch -> process only that batch
+-- -> record processing state -> next run -> already processed -> SKIP
+--
+-- Incremental Processing: which data should I process?
+-- MERGE: how should I insert/update that data in the target?
+
+-- COMMAND ----------
+
+-- ============================================================
+-- TOPIC 2: MERGE / UPSERT
+-- ============================================================
+
+-- Step 1: Create a small target table
+CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.merge_customer_demo
+USING DELTA
+AS
+SELECT
+    customer_id,
+    first_name,
+    last_name,
+    city,
+    state,
+    kyc_status,
+    risk_rating
+FROM Finflow_Project_catalog.silver.customers
+LIMIT 5;
+
+-- COMMAND ----------
+
+SELECT *
+FROM Finflow_Project_catalog.bronze.merge_customer_demo;
+
+-- COMMAND ----------
+
+-- Step 2: Create incoming data
+CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.merge_customer_incoming
+USING DELTA
+AS
+
+SELECT
+    'C0000001' AS customer_id,
+    'Pooja' AS first_name,
+    'Mehta' AS last_name,
+    'MUMBAI' AS city,
+    'MAHARASHTRA' AS state,
+    'VERIFIED' AS kyc_status,
+    'HIGH' AS risk_rating
+
+UNION ALL
+
+SELECT
+    'C0000006',
+    'Rahul',
+    'Sharma',
+    'PUNE',
+    'MAHARASHTRA',
+    'VERIFIED',
+    'MEDIUM';
+
+-- COMMAND ----------
+
+SELECT *
+FROM Finflow_Project_catalog.bronze.merge_customer_incoming;
+
+-- COMMAND ----------
+
+-- Step 3: Perform the MERGE
+MERGE INTO Finflow_Project_catalog.bronze.merge_customer_demo AS target
+USING Finflow_Project_catalog.bronze.merge_customer_incoming AS source
+ON target.customer_id = source.customer_id
+
+WHEN MATCHED THEN
+    UPDATE SET
+        target.first_name = source.first_name,
+        target.last_name = source.last_name,
+        target.city = source.city,
+        target.state = source.state,
+        target.kyc_status = source.kyc_status,
+        target.risk_rating = source.risk_rating
+
+WHEN NOT MATCHED THEN
+    INSERT (
+        customer_id,
+        first_name,
+        last_name,
+        city,
+        state,
+        kyc_status,
+        risk_rating
+    )
+    VALUES (
+        source.customer_id,
+        source.first_name,
+        source.last_name,
+        source.city,
+        source.state,
+        source.kyc_status,
+        source.risk_rating
+    );
+
+-- COMMAND ----------
+
+SELECT *
+FROM Finflow_Project_catalog.bronze.merge_customer_demo
+ORDER BY customer_id;
+
+-- COMMAND ----------
+
+-- Step 4: Production test: run the same MERGE again (idempotent, no duplicates)
+MERGE INTO Finflow_Project_catalog.bronze.merge_customer_demo AS target
+USING Finflow_Project_catalog.bronze.merge_customer_incoming AS source
+ON target.customer_id = source.customer_id
+
+WHEN MATCHED THEN
+    UPDATE SET
+        target.first_name = source.first_name,
+        target.last_name = source.last_name,
+        target.city = source.city,
+        target.state = source.state,
+        target.kyc_status = source.kyc_status,
+        target.risk_rating = source.risk_rating
+
+WHEN NOT MATCHED THEN
+    INSERT (
+        customer_id,
+        first_name,
+        last_name,
+        city,
+        state,
+        kyc_status,
+        risk_rating
+    )
+    VALUES (
+        source.customer_id,
+        source.first_name,
+        source.last_name,
+        source.city,
+        source.state,
+        source.kyc_status,
+        source.risk_rating
+    );
+
+-- COMMAND ----------
+
+SELECT
+    customer_id,
+    COUNT(*) AS record_count
+FROM Finflow_Project_catalog.bronze.merge_customer_demo
+GROUP BY customer_id
+ORDER BY customer_id;
+
+-- COMMAND ----------
+
+-- Step 5: What if the source has duplicate keys?
+CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.merge_duplicate_source
+USING DELTA
+AS
+
+SELECT
+    'C0000007' AS customer_id,
+    'Rahul' AS first_name,
+    'Sharma' AS last_name,
+    'PUNE' AS city,
+    'MAHARASHTRA' AS state,
+    'VERIFIED' AS kyc_status,
+    'LOW' AS risk_rating,
+    TIMESTAMP('2026-09-18 18:00:00') AS update_timestamp
+
+UNION ALL
+
+SELECT
+    'C0000007',
+    'Rahul',
+    'Sharma',
+    'MUMBAI',
+    'MAHARASHTRA',
+    'VERIFIED',
+    'HIGH',
+    TIMESTAMP('2026-09-18 18:10:00');
+
+-- COMMAND ----------
+
+SELECT
+    customer_id,
+    COUNT(*) AS record_count
+FROM Finflow_Project_catalog.bronze.merge_duplicate_source
+GROUP BY customer_id
+HAVING COUNT(*) > 1;
+
+-- COMMAND ----------
+
+-- Step 6: Keep only the latest record per customer
+CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.merge_duplicate_source_clean
+USING DELTA
+AS
+SELECT
+    customer_id,
+    first_name,
+    last_name,
+    city,
+    state,
+    kyc_status,
+    risk_rating,
+    update_timestamp
+FROM (
+    SELECT
+        *,
+        ROW_NUMBER() OVER (
+            PARTITION BY customer_id
+            ORDER BY update_timestamp DESC
+        ) AS rn
+    FROM Finflow_Project_catalog.bronze.merge_duplicate_source
+)
+WHERE rn = 1;
+
+-- COMMAND ----------
+
+SELECT *
+FROM Finflow_Project_catalog.bronze.merge_duplicate_source_clean;
+
+-- COMMAND ----------
+
+-- Step 8: MERGE the deduplicated source
+MERGE INTO Finflow_Project_catalog.bronze.merge_customer_demo AS target
+USING Finflow_Project_catalog.bronze.merge_duplicate_source_clean AS source
+ON target.customer_id = source.customer_id
+
+WHEN MATCHED THEN
+    UPDATE SET
+        target.first_name = source.first_name,
+        target.last_name = source.last_name,
+        target.city = source.city,
+        target.state = source.state,
+        target.kyc_status = source.kyc_status,
+        target.risk_rating = source.risk_rating
+
+WHEN NOT MATCHED THEN
+    INSERT (
+        customer_id,
+        first_name,
+        last_name,
+        city,
+        state,
+        kyc_status,
+        risk_rating
+    )
+    VALUES (
+        source.customer_id,
+        source.first_name,
+        source.last_name,
+        source.city,
+        source.state,
+        source.kyc_status,
+        source.risk_rating
+    );
+
+-- COMMAND ----------
+
+SELECT *
+FROM Finflow_Project_catalog.bronze.merge_customer_demo
+WHERE customer_id = 'C0000007';
+
+-- COMMAND ----------
+
+-- ============================================================
+-- TOPIC 3: DATA QUALITY GATES
+-- Rules for silver.transactions:
+--   Critical (pipeline must fail): transaction_id NULL = 0, customer_id NULL = 0,
+--     account_id NULL = 0, invalid status = 0, duplicate transaction_id = 0
+--   Warning: NULL amount > 0 (flagged, does not fail the pipeline)
+-- ============================================================
+
+-- Step 1: Quality gate metrics
+CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.transaction_quality_gate
+USING DELTA
+AS
+SELECT
+    current_timestamp() AS check_timestamp,
+
+    COUNT(*) AS total_records,
+
+    SUM(CASE
+        WHEN transaction_id IS NULL THEN 1
+        ELSE 0
+    END) AS null_transaction_id,
+
+    SUM(CASE
+        WHEN customer_id IS NULL THEN 1
+        ELSE 0
+    END) AS null_customer_id,
+
+    SUM(CASE
+        WHEN account_id IS NULL THEN 1
+        ELSE 0
+    END) AS null_account_id,
+
+    SUM(CASE
+        WHEN status NOT IN ('SUCCESS', 'FAILED', 'PENDING', 'REVERSED')
+             OR status IS NULL
+        THEN 1
+        ELSE 0
+    END) AS invalid_status,
+
+    SUM(CASE
+        WHEN amount IS NULL THEN 1
+        ELSE 0
+    END) AS null_amount,
+
+    COUNT(*) -
+    COUNT(DISTINCT transaction_id) AS duplicate_transaction_ids
+
+FROM Finflow_Project_catalog.silver.transactions;
+
+-- COMMAND ----------
+
+SELECT *
+FROM Finflow_Project_catalog.bronze.transaction_quality_gate;
+
+-- COMMAND ----------
+
+-- Step 3: Define PASS / FAIL
+SELECT
+    check_timestamp,
+    total_records,
+    null_transaction_id,
+    null_customer_id,
+    null_account_id,
+    invalid_status,
+    null_amount,
+    duplicate_transaction_ids,
+
+    CASE
+        WHEN null_transaction_id = 0
+         AND null_customer_id = 0
+         AND null_account_id = 0
+         AND invalid_status = 0
+         AND duplicate_transaction_ids = 0
+        THEN 'PASS'
+        ELSE 'FAIL'
+    END AS gate_status,
+
+    CASE
+        WHEN null_amount = 0
+        THEN 'PASS'
+        ELSE 'WARNING'
+    END AS amount_quality_status
+
+FROM Finflow_Project_catalog.bronze.transaction_quality_gate;
+
+-- COMMAND ----------
+
+-- Step 4: Create a failing test case
+-- Step 4A: Recreate the test table
+CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.transaction_quality_test
+USING DELTA
+AS
+SELECT
+    transaction_id,
+    transaction_timestamp,
+    customer_id,
+    account_id,
+    merchant_id,
+    transaction_type,
+    channel,
+    amount,
+    currency,
+    status,
+    source_system
+FROM Finflow_Project_catalog.silver.transactions
+LIMIT 1000;
+
+-- COMMAND ----------
+
+-- Add a deliberately bad record
+INSERT INTO Finflow_Project_catalog.bronze.transaction_quality_test
+VALUES (
+    NULL,
+    NULL,
+    'C0000001',
+    'A0000001',
+    NULL,
+    'CARD_PURCHASE',
+    'MOBILE',
+    500.00,
+    'INR',
+    'INVALID_STATUS',
+    'TEST_SYSTEM'
+);
+
+-- COMMAND ----------
+
+SELECT COUNT(*) AS total_records
+FROM Finflow_Project_catalog.bronze.transaction_quality_test;
+
+-- COMMAND ----------
+
+-- Step 4B: Run the quality gate on the test table
+SELECT
+    COUNT(*) AS total_records,
+
+    SUM(
+        CASE
+            WHEN transaction_id IS NULL THEN 1
+            ELSE 0
+        END
+    ) AS null_transaction_id,
+
+    SUM(
+        CASE
+            WHEN customer_id IS NULL THEN 1
+            ELSE 0
+        END
+    ) AS null_customer_id,
+
+    SUM(
+        CASE
+            WHEN account_id IS NULL THEN 1
+            ELSE 0
+        END
+    ) AS null_account_id,
+
+    SUM(
+        CASE
+            WHEN status NOT IN ('SUCCESS', 'FAILED', 'PENDING', 'REVERSED')
+                 OR status IS NULL
+            THEN 1
+            ELSE 0
+        END
+    ) AS invalid_status,
+
+    SUM(
+        CASE
+            WHEN amount IS NULL THEN 1
+            ELSE 0
+        END
+    ) AS null_amount
+
+FROM Finflow_Project_catalog.bronze.transaction_quality_test;
+
+-- COMMAND ----------
+
+-- Step 4C: Convert the checks into PASS/FAIL
+SELECT
+    CASE
+        WHEN SUM(CASE WHEN transaction_id IS NULL THEN 1 ELSE 0 END) = 0
+         AND SUM(CASE WHEN customer_id IS NULL THEN 1 ELSE 0 END) = 0
+         AND SUM(CASE WHEN account_id IS NULL THEN 1 ELSE 0 END) = 0
+         AND SUM(
+                CASE
+                    WHEN status NOT IN ('SUCCESS', 'FAILED', 'PENDING', 'REVERSED')
+                         OR status IS NULL
+                    THEN 1
+                    ELSE 0
+                END
+             ) = 0
+        THEN 'PASS'
+        ELSE 'FAIL'
+    END AS gate_status
+FROM Finflow_Project_catalog.bronze.transaction_quality_test;
+
+-- COMMAND ----------
+
+-- Step 5: Separate valid and invalid records
+-- 5A. Create a quarantine table (bad data is isolated with a rejection reason and timestamp)
+CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.transaction_quarantine
+USING DELTA
+AS
+SELECT
+    *,
+    CASE
+        WHEN transaction_id IS NULL THEN 'NULL_TRANSACTION_ID'
+        WHEN customer_id IS NULL THEN 'NULL_CUSTOMER_ID'
+        WHEN account_id IS NULL THEN 'NULL_ACCOUNT_ID'
+        WHEN status NOT IN ('SUCCESS', 'FAILED', 'PENDING', 'REVERSED')
+             OR status IS NULL
+            THEN 'INVALID_STATUS'
+        ELSE 'UNKNOWN'
+    END AS rejection_reason,
+    current_timestamp() AS quarantined_at
+FROM Finflow_Project_catalog.bronze.transaction_quality_test
+WHERE transaction_id IS NULL
+   OR customer_id IS NULL
+   OR account_id IS NULL
+   OR status NOT IN ('SUCCESS', 'FAILED', 'PENDING', 'REVERSED')
+   OR status IS NULL;
+
+-- COMMAND ----------
+
+SELECT *
+FROM Finflow_Project_catalog.bronze.transaction_quarantine;
+
+-- COMMAND ----------
+
+-- Step 5B: Create the valid dataset
+CREATE OR REPLACE TABLE Finflow_Project_catalog.bronze.transaction_quality_passed
+USING DELTA
+AS
+SELECT *
+FROM Finflow_Project_catalog.bronze.transaction_quality_test
+WHERE transaction_id IS NOT NULL
+  AND customer_id IS NOT NULL
+  AND account_id IS NOT NULL
+  AND status IN ('SUCCESS', 'FAILED', 'PENDING', 'REVERSED');
+
+-- COMMAND ----------
+
+SELECT COUNT(*) AS passed_records
+FROM Finflow_Project_catalog.bronze.transaction_quality_passed;
